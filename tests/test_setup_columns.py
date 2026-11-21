@@ -1,4 +1,4 @@
-"""Tests for the segmentation setup columns, their dedup key and the CSV migration."""
+"""Tests for the setup and time-series columns, their dedup key and the CSV migration."""
 
 import csv
 import dataclasses
@@ -15,10 +15,12 @@ from geo_eval_harness.config.schema import SegmentationConfig
 from geo_eval_harness.datasets import get_bench_dataset_class
 from geo_eval_harness.results import (
     SETUP_COLS,
+    TEMPORAL_COLS,
     EvaluationResult,
     format_setup_value,
     load_results,
     segmentation_setup_columns,
+    temporal_columns,
 )
 from geo_eval_harness.resume import ResumeState, load_completed, plan_dataset_run
 from tests.support.runner import _resume_row
@@ -163,7 +165,14 @@ def _seg_row(**overrides: object) -> dict[str, object]:
 
 @pytest.mark.parametrize(
     ("column", "other"),
-    [("epochs", "50"), ("backbone_lr", "0.0005"), ("adaptation", "full"), ("neck", "vit")],
+    [
+        ("epochs", "50"),
+        ("backbone_lr", "0.0005"),
+        ("adaptation", "full"),
+        ("neck", "vit"),
+        ("time_steps", "12"),
+        ("temporal_pool", "max"),
+    ],
 )
 def test_dedup_keeps_rows_that_differ_only_in_a_setup_column(
     tmp_path: Path, column: str, other: str
@@ -182,6 +191,46 @@ def test_dedup_compares_numeric_setup_cells_by_value(tmp_path: Path) -> None:
     df = load_results(tmp_path)
     assert len(df) == 1
     assert df["metric_value"].iloc[0] == pytest.approx(0.6)
+
+
+def test_dedup_compares_time_steps_by_value(tmp_path: Path) -> None:
+    rows = [_seg_row(config_hash="a", time_steps="4"), _seg_row(config_hash="b", time_steps="4.0")]
+    pd.DataFrame(rows).to_csv(tmp_path / "a.csv", index=False)
+    assert len(load_results(tmp_path)) == 1
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "cells"),
+    [
+        ({"multi_temporal": False, "task": "segmentation", "time_steps": None}, (None, None)),
+        ({"multi_temporal": True, "task": "segmentation", "time_steps": None}, ("1", None)),
+        ({"multi_temporal": True, "task": "segmentation", "time_steps": 1}, ("1", None)),
+        ({"multi_temporal": True, "task": "segmentation", "time_steps": 6}, ("6", "max")),
+        ({"multi_temporal": True, "task": "classification", "time_steps": 6}, ("6", None)),
+    ],
+)
+def test_temporal_columns(kwargs: dict, cells: tuple[str | None, str | None]) -> None:
+    assert temporal_columns(**kwargs, temporal_pool="max") == dict(
+        zip(TEMPORAL_COLS, cells, strict=True)
+    )
+
+
+@pytest.mark.parametrize(
+    ("dataset", "time_steps", "cells"),
+    [
+        ("burn_scars", None, (None, None)),
+        ("pastis", None, ("1", None)),
+        ("planteur", 4, ("4", "mean")),
+    ],
+)
+def test_result_metadata_records_time_series_settings(
+    dataset: str, time_steps: int | None, cells: tuple[str | None, str | None]
+) -> None:
+    cfg = RunConfig.model_validate(
+        {"model": {"name": "rcf"}, "datasets": [dataset], "input": {"time_steps": time_steps}}
+    )
+    row = _resume_row(cfg, method="seg-linear", metric_name="mIoU")
+    assert (row["time_steps"], row["temporal_pool"]) == cells
 
 
 def test_classification_rows_leave_setup_columns_empty(tmp_path: Path) -> None:
@@ -232,7 +281,11 @@ def test_committed_results_match_the_result_header() -> None:
 
 def test_migration_appends_empty_columns_and_keeps_rows(tmp_path: Path) -> None:
     migration = _load_migration()
-    old_header = [c for c in HEADER if c not in {*SETUP_COLS, "best_val_epoch", "best_val_miou"}]
+    old_header = [
+        c
+        for c in HEADER
+        if c not in {*TEMPORAL_COLS, *SETUP_COLS, "best_val_epoch", "best_val_miou"}
+    ]
     old_header.append("custom")
     rows = [
         {**dict.fromkeys(old_header, ""), "dataset": "a", "bands": "B02,B03", "custom": "x"},
@@ -251,5 +304,5 @@ def test_migration_appends_empty_columns_and_keeps_rows(tmp_path: Path) -> None:
         migrated = list(reader)
     for old, new in zip(rows, migrated, strict=True):
         assert {k: new[k] for k in old} == old
-        assert all(new[c] == "" for c in SETUP_COLS)
+        assert all(new[c] == "" for c in (*TEMPORAL_COLS, *SETUP_COLS))
     assert migration.migrate(tmp_path) == (1, 0, 2)

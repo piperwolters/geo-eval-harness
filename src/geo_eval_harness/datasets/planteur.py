@@ -144,6 +144,7 @@ class PLANTEUR(BenchDataset, Dataset):
 
     name = "planteur"
     task = "segmentation"
+    multi_temporal = True
     num_classes = 8
     multilabel = False
     rgb_bands: ClassVar[list[str]] = ["b04", "b03", "b02"]

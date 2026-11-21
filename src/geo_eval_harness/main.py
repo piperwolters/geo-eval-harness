@@ -52,6 +52,7 @@ from geo_eval_harness.results import (
     format_setup_value,
     model_results_path,
     segmentation_setup_columns,
+    temporal_columns,
 )
 from geo_eval_harness.resume import (
     KEY_COLS,
@@ -98,6 +99,8 @@ class ResultMetadata(TypedDict):
     bootstrap: int
     res: float | None
     pool: str | None
+    time_steps: str | None
+    temporal_pool: str | None
     feature_dim: NotRequired[int]
     n_train: NotRequired[int]
     n_val: NotRequired[int]
@@ -970,6 +973,12 @@ def dataset_metadata(
         "bootstrap": cfg.classification.bootstrap_samples,
         "res": model_cfg.kwargs.get("res"),
         "pool": model_cfg.kwargs.get("pool"),
+        **temporal_columns(
+            multi_temporal=ds_cls.multi_temporal,
+            task=ds_cls.task,
+            time_steps=cfg.input.time_steps,
+            temporal_pool=cfg.segmentation.temporal_pool,
+        ),
     }
 
 

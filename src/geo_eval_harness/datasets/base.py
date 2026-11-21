@@ -42,6 +42,8 @@ class BenchDataset(ABC):
         multilabel: Whether labels are multi-hot (e.g. BigEarthNet).
         supports_partitions: Whether the dataset honours a non-default
             ``partition`` argument (V1 GeoBench datasets do; V2 does not).
+        multi_temporal: Whether :meth:`get_dataset` accepts ``time_steps``. Without it a
+            sample holds one date.
     """
 
     name: str
@@ -53,6 +55,7 @@ class BenchDataset(ABC):
     split_sizes: ClassVar[dict[str, int]]
     multilabel: bool = False
     supports_partitions: bool = False
+    multi_temporal: ClassVar[bool] = False
 
     @property
     def num_channels(self) -> int:

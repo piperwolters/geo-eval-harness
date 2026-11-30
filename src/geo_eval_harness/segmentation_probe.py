@@ -397,7 +397,10 @@ class SegmentationProbe(nn.Module):
                 images = (batch["image"] if isinstance(batch, dict) else batch[0]).to(device)
                 if isinstance(batch, dict):
                     yield self._backbone_features(
-                        images, batch.get("doy"), time_valid=batch.get("time_valid")
+                        images,
+                        batch.get("doy"),
+                        time_valid=batch.get("time_valid"),
+                        timestamps=batch.get("timestamps"),
                     )
                 else:
                     yield self._backbone_features(images)
@@ -410,26 +413,46 @@ class SegmentationProbe(nn.Module):
         doy: torch.Tensor | None = None,
         *,
         time_valid: torch.Tensor | None = None,
+        timestamps: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Run the backbone on images or a time series and return the hooked feature maps."""
         self._validate_temporal_input(x)
         x, layout = self._flatten_time(x, time_valid)
         self._features.clear()
-        self._run_backbone(x, doy)
+        self._run_backbone(x, doy, timestamps=timestamps, time_valid=time_valid)
         features = [self._process_feature(self._features[n]) for n in self.layer_names]
         if layout is not None:
             features = [self._pool_time(f, layout) for f in features]
         return features
 
-    def _run_backbone(self, x: torch.Tensor, doy: torch.Tensor | None = None) -> None:
-        """Run the backbone to fill the hooks; a frozen one runs under CUDA autocast if ``amp``."""
+    def _run_backbone(
+        self,
+        x: torch.Tensor,
+        doy: torch.Tensor | None = None,
+        *,
+        timestamps: torch.Tensor | None = None,
+        time_valid: torch.Tensor | None = None,
+    ) -> None:
+        """Run the backbone to fill the hooks; a frozen one runs under CUDA autocast if ``amp``.
+
+        A series still shaped ``(B, T, C, H, W)`` goes whole to a native backbone.
+        """
+
+        def run() -> None:
+            if x.ndim == 5:
+                cast(Any, self.backbone).forward_series(
+                    x, timestamps=timestamps, time_valid=time_valid
+                )
+            else:
+                forward_model_batch(self.backbone, x, doy=doy)
+
         if self.freeze_backbone:
             self.backbone.eval()
             use_amp = self.amp and x.device.type == "cuda"
             with torch.no_grad(), torch.autocast(device_type=x.device.type, enabled=use_amp):
-                _ = forward_model_batch(self.backbone, x, doy=doy)
+                run()
         else:
-            _ = forward_model_batch(self.backbone, x, doy=doy)
+            run()
 
     def _upernet_decoder(self) -> nn.Module:
         upernet = self.head.head if isinstance(self.head, NeckedHead) else self.head
@@ -587,9 +610,15 @@ class SegmentationProbe(nn.Module):
                 return feat.permute(0, 3, 1, 2).contiguous()
         return feat
 
+    @property
+    def _native_series(self) -> bool:
+        return bool(getattr(self.backbone, "native_time_series", False))
+
     def _validate_temporal_input(self, images: torch.Tensor) -> None:
         if images.ndim == 5 and getattr(self.backbone, "snapshot_only", False):
             raise ValueError("This backbone supports snapshots only; drop input.time_steps.")
+        if images.ndim == 5 and self._native_series and self.temporal_pool != "mean":
+            raise ValueError("A native time-series backbone pools dates itself; use mean.")
 
     def reshape_tokens(self, feat: torch.Tensor) -> torch.Tensor:
         """Reshape token features into a spatial grid, accounting for prefix tokens.
@@ -661,19 +690,25 @@ class SegmentationProbe(nn.Module):
                     images, masks = batch[0].to(device), batch[1]
 
                 self._validate_temporal_input(images)
-                images, layout = self._flatten_time(
-                    images, batch.get("time_valid") if isinstance(batch, dict) else None
+                series = (
+                    {k: batch.get(k) for k in ("time_valid", "timestamps")}
+                    if isinstance(batch, dict)
+                    else {}
                 )
+                images, layout = self._flatten_time(images, series.get("time_valid"))
 
                 if masks.ndim == 4:
                     masks = masks.squeeze(1)
                 masks = masks.long()
                 self._features.clear()
-                _ = forward_model_batch(
-                    self.backbone,
-                    images,
-                    doy=batch.get("doy") if isinstance(batch, dict) else None,
-                )
+                if images.ndim == 5:
+                    cast(Any, self.backbone).forward_series(images, **series)
+                else:
+                    forward_model_batch(
+                        self.backbone,
+                        images,
+                        doy=batch.get("doy") if isinstance(batch, dict) else None,
+                    )
 
                 for li, n in enumerate(self.layer_names):
                     feat = self._process_feature(self._features[n])
@@ -695,6 +730,7 @@ class SegmentationProbe(nn.Module):
         *,
         doy: torch.Tensor | None = None,
         time_valid: torch.Tensor | None = None,
+        timestamps: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute segmentation logits from input images.
 
@@ -704,6 +740,8 @@ class SegmentationProbe(nn.Module):
                 This gives the head one map per sample.
             doy: Optional image-aligned ordinal dates for date-aware backbones.
             time_valid: Optional ``(B, T)`` mask of real dates; pooling skips the others.
+            timestamps: Optional ``(B, T, 3)`` dates for a backbone that encodes the series
+                natively (``native_time_series``); its tokens are then not pooled here.
 
         Returns:
             Logits tensor of shape ``(B, num_classes, H, W)``.
@@ -712,7 +750,7 @@ class SegmentationProbe(nn.Module):
         self._validate_temporal_input(x)
         x, layout = self._flatten_time(x, time_valid)
 
-        self._run_backbone(x, doy)
+        self._run_backbone(x, doy, timestamps=timestamps, time_valid=time_valid)
 
         features = [self._process_feature(self._features[n]) for n in self.layer_names]
         if (
@@ -738,16 +776,16 @@ class SegmentationProbe(nn.Module):
                 self._anyup.guidance = None
         return self.head(features, input_h, input_w)
 
-    @staticmethod
     def _flatten_time(
-        x: torch.Tensor, time_valid: torch.Tensor | None
+        self, x: torch.Tensor, time_valid: torch.Tensor | None
     ) -> tuple[torch.Tensor, int | torch.Tensor | None]:
         """Flatten a ``(B, T, C, H, W)`` series to the frames to encode.
 
-        Returns the frames and the layout :meth:`_pool_time` needs: ``None`` for images, ``T``
-        for a full series, or the ``(B, T)`` mask whose valid frames alone are kept.
+        Returns the frames and the layout :meth:`_pool_time` needs: ``None`` for images and for
+        a native backbone's whole series, ``T`` for a full series, or the ``(B, T)`` mask whose
+        valid frames alone are kept.
         """
-        if x.ndim != 5:
+        if x.ndim != 5 or self._native_series:
             return x, None
         if time_valid is None:
             return x.flatten(0, 1), x.shape[1]

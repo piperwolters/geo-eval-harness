@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
-from typing import ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 from torch.utils.data import Dataset
@@ -25,12 +25,18 @@ def _s2_dates(dataset: GeoBenchv2, index: int) -> list[str]:
     return [str(int(date)) for date in rows.loc[rows["tortilla:id"] == "s2", "dates"].iloc[0]]
 
 
+def _timestamp(date: str) -> list[int]:
+    """Return a ``YYYYMMDD`` date as OlmoEarth's ``(day, month - 1, year)``."""
+    return [int(date[6:]), int(date[4:6]) - 1, int(date[:4])]
+
+
 class _SeriesDataset(Dataset):
     """Return every Sentinel-2 acquisition, or calendar-month medians, with ``time_valid``.
 
     ``all`` left-aligns the acquisitions in :data:`_MAX_DATES` slots. ``monthly`` takes the
-    per-pixel median of each month in :data:`_COMPOSITE_MONTHS`; a month without acquisitions
-    stays zero and invalid.
+    per-pixel median of each month in :data:`_COMPOSITE_MONTHS`, dated the 15th; a month
+    without acquisitions stays zero and invalid. ``timestamps`` holds each slot's
+    ``(day, month - 1, year)``, zero for empty slots.
     """
 
     def __init__(self, dataset: Dataset, source: GeoBenchv2, sampling: str) -> None:
@@ -47,13 +53,15 @@ class _SeriesDataset(Dataset):
             raise ValueError(f"PASTIS sample {index} has {len(dates)} acquisitions.")
         # Upstream subsamples longer series and cannot pad its dates past a series' length, so it
         # loads exactly this sample's acquisitions.
-        self.source._inner.num_time_steps = len(dates)
+        cast(Any, self.source._inner).num_time_steps = len(dates)
         sample = self.dataset[index]
         frames: torch.Tensor = sample["image"]
         if self.sampling == "all":
             image = frames.new_zeros(_MAX_DATES, *frames.shape[1:])
             image[: len(dates)] = frames
             valid = torch.arange(_MAX_DATES) < len(dates)
+            timestamps = torch.zeros(_MAX_DATES, 3, dtype=torch.long)
+            timestamps[: len(dates)] = torch.tensor([_timestamp(date) for date in dates])
         else:
             months = [date[:6] for date in dates]
             image = frames.new_zeros(len(_COMPOSITE_MONTHS), *frames.shape[1:])
@@ -63,8 +71,11 @@ class _SeriesDataset(Dataset):
                 if picks:
                     image[slot] = frames[picks].median(dim=0).values
                     valid[slot] = True
+            timestamps = torch.tensor([_timestamp(f"{month}15") for month in _COMPOSITE_MONTHS])
+            timestamps[~valid] = 0
         sample["image"] = image
         sample["time_valid"] = valid
+        sample["timestamps"] = timestamps
         return sample
 
 

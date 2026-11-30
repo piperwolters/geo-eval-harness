@@ -108,3 +108,66 @@ def test_dates_outside_time_valid_are_neither_encoded_nor_pooled(
         uncached = temporal_probe(images, time_valid=valid)
         cached = temporal_probe.head(list(cache.layer_tensors), 4, 4)
     torch.testing.assert_close(cached, uncached)
+
+
+class _NativeSeriesBackbone(nn.Module):
+    """Encodes a whole series: the mean of its valid dates through one 1x1 convolution."""
+
+    native_time_series = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.num_channels = 1
+        self.layer = nn.Conv2d(1, 2, 1, bias=False)
+        self.calls: list[tuple[tuple[int, ...], torch.Tensor]] = []
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.layer(x)
+
+    def forward_series(
+        self, x: torch.Tensor, *, timestamps: torch.Tensor, time_valid: torch.Tensor
+    ) -> torch.Tensor:
+        self.calls.append((tuple(x.shape), timestamps))
+        weight = time_valid[:, :, None, None, None].float()
+        return self.layer((x * weight).sum(dim=1) / weight.sum(dim=1))
+
+
+def test_a_native_backbone_receives_the_whole_series_and_is_not_pooled_again() -> None:
+    backbone = _NativeSeriesBackbone()
+    probe = SegmentationProbe(backbone, ["layer"], num_classes=2).eval()
+    images = torch.arange(2 * 3 * 16, dtype=torch.float32).reshape(2, 3, 1, 4, 4) % 7
+    valid = torch.tensor([[True, True, False], [True, False, True]])
+    timestamps = torch.arange(2 * 3 * 3).reshape(2, 3, 3)
+    dataset = [
+        {
+            "image": i,
+            "mask": torch.zeros(1, 4, 4, dtype=torch.int32),
+            "time_valid": v,
+            "timestamps": t,
+        }
+        for i, v, t in zip(images, valid, timestamps, strict=True)
+    ]
+    backbone.calls.clear()
+
+    cache = probe.extract_segmentation_features(
+        DataLoader(dataset, batch_size=2), cache_dtype=torch.float32
+    )
+
+    ((shape, seen_timestamps),) = backbone.calls
+    assert shape == (2, 3, 1, 4, 4)
+    torch.testing.assert_close(seen_timestamps, timestamps)
+    with torch.no_grad():
+        expected = backbone.forward_series(images, timestamps=timestamps, time_valid=valid)
+        torch.testing.assert_close(cache.layer_tensors[0], expected)
+        torch.testing.assert_close(
+            probe(images, time_valid=valid, timestamps=timestamps),
+            probe.head(list(cache.layer_tensors), 4, 4),
+        )
+
+
+def test_a_native_backbone_rejects_max_pooling() -> None:
+    probe = SegmentationProbe(
+        _NativeSeriesBackbone(), ["layer"], num_classes=2, temporal_pool="max"
+    )
+    with pytest.raises(ValueError, match="pools dates itself"):
+        probe(torch.zeros(1, 2, 1, 4, 4))

@@ -512,6 +512,12 @@ class TestPASTISTemporalSampling:
         assert sample["image"].shape == (64, 2, 16, 16)
         assert sample["time_valid"].tolist() == [True] * 3 + [False] * 61
         assert sample["image"][:4, 0, 0, 0].tolist() == [1.0, 5.0, 2.0, 0.0]
+        assert sample["timestamps"][:4].tolist() == [
+            [5, 10, 2018],
+            [20, 10, 2018],
+            [10, 2, 2019],
+            [0, 0, 0],
+        ]
 
     def test_monthly_takes_the_median_of_each_month(self):
         sample = PASTIS().get_dataset("train", bands=("b04",), temporal_sampling="monthly")[0]
@@ -519,6 +525,11 @@ class TestPASTISTemporalSampling:
         # Slots run from November 2018 to October 2019.
         assert sample["time_valid"].nonzero().flatten().tolist() == [0, 4]
         assert sample["image"][[0, 4], 0, 0, 0].tolist() == [1.0, 2.0]
+        assert sample["timestamps"][[0, 1, 4]].tolist() == [
+            [15, 10, 2018],
+            [0, 0, 0],
+            [15, 2, 2019],
+        ]
 
     def test_series_are_resized(self):
         _, train_dl, _ = get_datasets(

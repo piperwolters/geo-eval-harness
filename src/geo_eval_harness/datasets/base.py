@@ -44,6 +44,8 @@ class BenchDataset(ABC):
             ``partition`` argument (V1 GeoBench datasets do; V2 does not).
         multi_temporal: Whether :meth:`get_dataset` accepts ``time_steps``. Without it a
             sample holds one date.
+        temporal_samplings: Values :meth:`get_dataset` accepts for ``temporal_sampling``
+            besides ``"even"`` (``time_steps`` evenly spaced dates).
     """
 
     name: str
@@ -56,6 +58,7 @@ class BenchDataset(ABC):
     multilabel: bool = False
     supports_partitions: bool = False
     multi_temporal: ClassVar[bool] = False
+    temporal_samplings: ClassVar[tuple[str, ...]] = ()
 
     @property
     def num_channels(self) -> int:

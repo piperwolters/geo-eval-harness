@@ -21,6 +21,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TypedDict
 
 import numpy as np
 import pandas as pd
@@ -82,9 +83,11 @@ NUMERIC_SETUP_COLS = frozenset(
 #: is restored. The ``config_hash`` payload names the same protocol ``best-validation-miou``.
 SELECTION_METRIC = "val_miou"
 
-#: Time-series columns: the number of dates per sample and, for segmentation, how per-date
-#: features are pooled. Empty on single-date datasets; ``temporal_pool`` is also empty for one date.
-TEMPORAL_COLS = ("time_steps", "temporal_pool")
+#: Time-series columns: the number of dates per sample, how they are chosen (``even``,
+#: ``monthly`` or ``all``) and, for segmentation, how per-date features are pooled. Empty on
+#: single-date datasets; ``temporal_pool`` is also empty for one date and ``time_steps`` for
+#: ``all``, whose length varies.
+TEMPORAL_COLS = ("time_steps", "temporal_sampling", "temporal_pool")
 
 DEDUP_KEY_COLS = (*_BASE_DEDUP_KEY_COLS, *TEMPORAL_COLS, *SETUP_COLS)
 
@@ -137,20 +140,34 @@ def segmentation_setup_columns(seg: SegmentationConfig) -> dict[str, str | None]
     return {col: format_setup_value(columns[col]) for col in SETUP_COLS}
 
 
+class TemporalCells(TypedDict):
+    """The :data:`TEMPORAL_COLS` cells of one result row."""
+
+    time_steps: str | None
+    temporal_sampling: str | None
+    temporal_pool: str | None
+
+
 def temporal_columns(
-    *, multi_temporal: bool, task: str, time_steps: int | None, temporal_pool: str
-) -> dict[str, str | None]:
+    *,
+    multi_temporal: bool,
+    task: str,
+    time_steps: int | None,
+    temporal_pool: str,
+    temporal_sampling: str = "even",
+) -> TemporalCells:
     """Return the :data:`TEMPORAL_COLS` cells of a run.
 
     Multi-temporal datasets return one date when ``time_steps`` is unset, so their rows record
-    ``1`` rather than leaving the cell empty.
+    ``1`` rather than leaving the cell empty. ``monthly`` composites record twelve dates.
     """
     if not multi_temporal:
-        return dict.fromkeys(TEMPORAL_COLS)
-    steps = 1 if time_steps is None else time_steps
-    pooled = task == "segmentation" and steps > 1
+        return {"time_steps": None, "temporal_sampling": None, "temporal_pool": None}
+    steps = {"even": 1 if time_steps is None else time_steps, "monthly": 12}.get(temporal_sampling)
+    pooled = task == "segmentation" and (steps is None or steps > 1)
     return {
         "time_steps": format_setup_value(steps),
+        "temporal_sampling": temporal_sampling,
         "temporal_pool": temporal_pool if pooled else None,
     }
 
@@ -408,6 +425,7 @@ class EvaluationResult:
     pool: str | None = None
     # TEMPORAL_COLS text from temporal_columns; empty on single-date datasets.
     time_steps: str | None = None
+    temporal_sampling: str | None = None
     temporal_pool: str | None = None
     # Segmentation setup (SETUP_COLS, text from segmentation_setup_columns; empty otherwise).
     adaptation: str | None = None

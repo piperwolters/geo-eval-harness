@@ -36,6 +36,11 @@ logger = logging.getLogger(__name__)
 SegMetrics = dict[str, float]
 
 
+def _time_valid_kwargs(time_valid: torch.Tensor | None) -> dict[str, torch.Tensor]:
+    """Pass a series' ``time_valid`` mask only when there is one."""
+    return {} if time_valid is None else {"time_valid": time_valid}
+
+
 @dataclass(frozen=True, kw_only=True)
 class EpochRecord:
     """Training and validation measurements for one completed segmentation epoch.
@@ -291,6 +296,7 @@ class SegmentationSolver:
         tracker: "_EpochTracker",
         *,
         doy: torch.Tensor | None = None,
+        time_valid: torch.Tensor | None = None,
     ) -> None:
         """Take one optimizer step, or count and skip a batch whose backbone features overflowed.
 
@@ -299,7 +305,7 @@ class SegmentationSolver:
         self.optimizer.zero_grad()
         with torch.autocast(device_type=self.device_type, enabled=self.use_amp):
             try:
-                logits = self.model(images, doy=doy)
+                logits = self.model(images, doy=doy, **_time_valid_kwargs(time_valid))
             except NonFiniteFeaturesError:  # allow-except: skip the batch before the head
                 tracker.nonfinite += 1
                 return
@@ -508,6 +514,7 @@ class SegmentationSolver:
                     masks,
                     tracker,
                     doy=batch.get("doy") if isinstance(batch, dict) else None,
+                    time_valid=batch.get("time_valid") if isinstance(batch, dict) else None,
                 )
 
             self._check_nonfinite(tracker)
@@ -759,7 +766,11 @@ class SegmentationSolver:
             masks = masks.long()
             with torch.autocast(device_type=self.device_type, enabled=self.use_amp):
                 logits = self.model(
-                    images, doy=batch.get("doy") if isinstance(batch, dict) else None
+                    images,
+                    doy=batch.get("doy") if isinstance(batch, dict) else None,
+                    **_time_valid_kwargs(
+                        batch.get("time_valid") if isinstance(batch, dict) else None
+                    ),
                 )
             yield logits, masks
 

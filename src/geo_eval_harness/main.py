@@ -100,6 +100,7 @@ class ResultMetadata(TypedDict):
     res: float | None
     pool: str | None
     time_steps: str | None
+    temporal_sampling: str | None
     temporal_pool: str | None
     feature_dim: NotRequired[int]
     n_train: NotRequired[int]
@@ -978,6 +979,7 @@ def dataset_metadata(
             task=ds_cls.task,
             time_steps=cfg.input.time_steps,
             temporal_pool=cfg.segmentation.temporal_pool,
+            temporal_sampling=cfg.input.temporal_sampling,
         ),
     }
 
@@ -989,6 +991,8 @@ def _cache_segmentation_loaders(
     mode = cfg.runtime.sample_cache
     if mode == "none":
         return loaders
+    if cfg.input.temporal_sampling != "even":
+        raise ValueError("runtime.sample_cache keeps no time_valid mask; use 'none'.")
     from geo_eval_harness.datasets.sample_cache import cache_loader
 
     num_classes = get_bench_dataset_class(ds_name).num_classes
@@ -1060,6 +1064,7 @@ def run_dataset(
         interpolation=cfg.input.interpolation,
         bands=cfg.input.bands,
         time_steps=cfg.input.time_steps,
+        temporal_sampling=cfg.input.temporal_sampling,
     )
 
     bench = ds_cls()

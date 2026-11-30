@@ -76,3 +76,35 @@ def test_cached_temporal_features_match_uncached_predictions(
         cached = temporal_probe.head([features.float() for features in cache.layer_tensors], 4, 4)
     tolerance = 1e-3 if cache_dtype == torch.float16 else 1e-6
     torch.testing.assert_close(cached, uncached, rtol=tolerance, atol=tolerance)
+
+
+def test_dates_outside_time_valid_are_neither_encoded_nor_pooled(
+    temporal_probe: SegmentationProbe,
+) -> None:
+    images = torch.arange(4 * 3 * 16, dtype=torch.float32).reshape(4, 3, 1, 4, 4) % 13 - 6
+    valid = torch.tensor([[1, 1, 1], [1, 0, 0], [1, 1, 0], [0, 1, 1]], dtype=torch.bool)
+    images[~valid] = 100.0
+    dataset = [
+        {"image": image, "mask": torch.zeros(1, 4, 4, dtype=torch.int32), "time_valid": dates}
+        for image, dates in zip(images, valid, strict=True)
+    ]
+    calls: list[tuple[int, ...]] = []
+
+    def record_batch(_module: nn.Module, inputs: tuple[torch.Tensor, ...]) -> None:
+        calls.append(tuple(inputs[0].shape))
+
+    with temporal_probe.backbone.register_forward_pre_hook(record_batch):
+        cache = temporal_probe.extract_segmentation_features(
+            DataLoader(dataset, batch_size=2), cache_dtype=torch.float32
+        )
+
+    assert calls == [(4, 1, 4, 4), (4, 1, 4, 4)]
+    for sample, (image, dates) in enumerate(zip(images, valid, strict=True)):
+        fine = torch.cat([image[dates], -image[dates]], dim=1).clamp_min(0)
+        expected = fine.mean(dim=0) if temporal_probe.temporal_pool == "mean" else fine.amax(dim=0)
+        torch.testing.assert_close(cache.layer_tensors[0][sample], expected)
+
+    with torch.no_grad():
+        uncached = temporal_probe(images, time_valid=valid)
+        cached = temporal_probe.head(list(cache.layer_tensors), 4, 4)
+    torch.testing.assert_close(cached, uncached)

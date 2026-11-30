@@ -473,6 +473,77 @@ class TestPASTISSampleConstruction:
             BurnScars().get_dataset("train", time_steps=2)
 
 
+class MockPASTISSeries(MockPASTIS):
+    """Three dated S2 frames; like upstream, it subsamples to ``num_time_steps`` at load time."""
+
+    dates = (20181105, 20181120, 20190310)
+    frame_values = (1.0, 5.0, 2.0)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.num_time_steps = kwargs["num_time_steps"]
+        self.data_df.read.return_value = pd.DataFrame(
+            {"tortilla:id": ["s2"], "dates": [np.array(self.dates)]}
+        )
+
+    def __getitem__(self, idx):
+        del idx
+        if self.num_time_steps != len(self.dates):
+            raise ValueError("upstream cannot pad the dates of a shorter series")
+        values = torch.tensor(self.frame_values)
+        bands = len(self.band_order["s2"])
+        sample = {
+            "image_s2": values[:, None, None, None].expand(-1, bands, self.h, self.w).clone(),
+            "mask": torch.zeros(self.h, self.w, dtype=torch.long),
+        }
+        if self.transforms is not None:
+            sample = self.transforms(sample)
+        return {"image": sample["image_s2"].permute(1, 0, 2, 3), "mask": sample["mask"]}
+
+
+class TestPASTISTemporalSampling:
+    @pytest.fixture(autouse=True)
+    def mocked_pastis(self):
+        with patch("geobench_v2.datasets.GeoBenchPASTIS", MagicMock(side_effect=MockPASTISSeries)):
+            yield
+
+    def test_all_keeps_every_acquisition_in_order(self):
+        sample = PASTIS().get_dataset("train", bands=("b04", "b03"), temporal_sampling="all")[0]
+        assert sample["image"].shape == (64, 2, 16, 16)
+        assert sample["time_valid"].tolist() == [True] * 3 + [False] * 61
+        assert sample["image"][:4, 0, 0, 0].tolist() == [1.0, 5.0, 2.0, 0.0]
+
+    def test_monthly_takes_the_median_of_each_month(self):
+        sample = PASTIS().get_dataset("train", bands=("b04",), temporal_sampling="monthly")[0]
+        assert sample["image"].shape == (12, 1, 16, 16)
+        # Slots run from November 2018 to October 2019.
+        assert sample["time_valid"].nonzero().flatten().tolist() == [0, 4]
+        assert sample["image"][[0, 4], 0, 0, 0].tolist() == [1.0, 2.0]
+
+    def test_series_are_resized(self):
+        _, train_dl, _ = get_datasets(
+            dataset_name="pastis",
+            batch_size=2,
+            num_workers=0,
+            image_size=8,
+            bands=("b04",),
+            temporal_sampling="monthly",
+        )
+        batch = next(iter(train_dl))
+        assert batch["image"].shape == (2, 12, 1, 8, 8)
+        assert batch["time_valid"].shape == (2, 12)
+
+    def test_series_reject_radar_bands(self):
+        with pytest.raises(ValueError, match="S2 bands only"):
+            PASTIS().get_dataset("train", bands=("b04", "vv_asc"), temporal_sampling="all")
+
+
+def test_temporal_sampling_needs_a_dataset_that_supports_it(mock_v2_env):
+    del mock_v2_env
+    with pytest.raises(ValueError, match="does not support temporal_sampling"):
+        get_datasets(dataset_name="burn_scars", num_workers=0, temporal_sampling="monthly")
+
+
 def test_dynamic_earthnet_s2_names_select_stored_bands() -> None:
     """Dynamic EarthNet Sentinel-2 files store the 10 m bands, then the 20 m, then the 60 m."""
     from geobench_v2.datasets import GeoBenchDynamicEarthNet

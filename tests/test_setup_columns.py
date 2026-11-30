@@ -171,6 +171,7 @@ def _seg_row(**overrides: object) -> dict[str, object]:
         ("adaptation", "full"),
         ("neck", "vit"),
         ("time_steps", "12"),
+        ("temporal_sampling", "monthly"),
         ("temporal_pool", "max"),
     ],
 )
@@ -199,38 +200,69 @@ def test_dedup_compares_time_steps_by_value(tmp_path: Path) -> None:
     assert len(load_results(tmp_path)) == 1
 
 
+SEG = {"multi_temporal": True, "task": "segmentation"}
+
+
 @pytest.mark.parametrize(
     ("kwargs", "cells"),
     [
-        ({"multi_temporal": False, "task": "segmentation", "time_steps": None}, (None, None)),
-        ({"multi_temporal": True, "task": "segmentation", "time_steps": None}, ("1", None)),
-        ({"multi_temporal": True, "task": "segmentation", "time_steps": 1}, ("1", None)),
-        ({"multi_temporal": True, "task": "segmentation", "time_steps": 6}, ("6", "max")),
-        ({"multi_temporal": True, "task": "classification", "time_steps": 6}, ("6", None)),
+        (
+            {"multi_temporal": False, "task": "segmentation", "time_steps": None},
+            (None, None, None),
+        ),
+        ({**SEG, "time_steps": None}, ("1", "even", None)),
+        ({**SEG, "time_steps": 1}, ("1", "even", None)),
+        ({**SEG, "time_steps": 6}, ("6", "even", "max")),
+        ({**SEG, "task": "classification", "time_steps": 6}, ("6", "even", None)),
+        ({**SEG, "time_steps": None, "temporal_sampling": "monthly"}, ("12", "monthly", "max")),
+        ({**SEG, "time_steps": None, "temporal_sampling": "all"}, (None, "all", "max")),
     ],
 )
-def test_temporal_columns(kwargs: dict, cells: tuple[str | None, str | None]) -> None:
+def test_temporal_columns(kwargs: dict, cells: tuple[str | None, ...]) -> None:
     assert temporal_columns(**kwargs, temporal_pool="max") == dict(
         zip(TEMPORAL_COLS, cells, strict=True)
     )
 
 
 @pytest.mark.parametrize(
-    ("dataset", "time_steps", "cells"),
+    ("dataset", "inputs", "cells"),
     [
-        ("burn_scars", None, (None, None)),
-        ("pastis", None, ("1", None)),
-        ("planteur", 4, ("4", "mean")),
+        ("burn_scars", {}, (None, None, None)),
+        ("pastis", {}, ("1", "even", None)),
+        ("planteur", {"time_steps": 4}, ("4", "even", "mean")),
+        ("pastis", {"temporal_sampling": "all"}, (None, "all", "mean")),
     ],
 )
 def test_result_metadata_records_time_series_settings(
-    dataset: str, time_steps: int | None, cells: tuple[str | None, str | None]
+    dataset: str, inputs: dict, cells: tuple[str | None, ...]
 ) -> None:
     cfg = RunConfig.model_validate(
-        {"model": {"name": "rcf"}, "datasets": [dataset], "input": {"time_steps": time_steps}}
+        {"model": {"name": "rcf"}, "datasets": [dataset], "input": inputs}
     )
     row = _resume_row(cfg, method="seg-linear", metric_name="mIoU")
-    assert (row["time_steps"], row["temporal_pool"]) == cells
+    assert tuple(row[col] for col in TEMPORAL_COLS) == cells
+
+
+def test_temporal_sampling_rejects_time_steps() -> None:
+    with pytest.raises(ValueError, match="drop time_steps"):
+        RunConfig.model_validate(
+            {
+                "model": {"name": "rcf"},
+                "datasets": ["pastis"],
+                "input": {"time_steps": 6, "temporal_sampling": "monthly"},
+            }
+        )
+
+
+def test_only_a_non_default_temporal_sampling_changes_the_resume_hash() -> None:
+    def config_hash(**inputs: object) -> str:
+        cfg = RunConfig.model_validate(
+            {"model": {"name": "rcf"}, "datasets": ["pastis"], "input": inputs}
+        )
+        return _resume_row(cfg, method="seg-linear", metric_name="mIoU")["config_hash"]
+
+    assert config_hash() == config_hash(temporal_sampling="even")
+    assert config_hash() != config_hash(temporal_sampling="monthly")
 
 
 def test_classification_rows_leave_setup_columns_empty(tmp_path: Path) -> None:

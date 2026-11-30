@@ -395,26 +395,30 @@ class SegmentationProbe(nn.Module):
         try:
             for batch in train:
                 images = (batch["image"] if isinstance(batch, dict) else batch[0]).to(device)
-                yield self._backbone_features(
-                    images, batch.get("doy") if isinstance(batch, dict) else None
-                )
+                if isinstance(batch, dict):
+                    yield self._backbone_features(
+                        images, batch.get("doy"), time_valid=batch.get("time_valid")
+                    )
+                else:
+                    yield self._backbone_features(images)
         finally:
             self.backbone.train(was_training)
 
     def _backbone_features(
-        self, x: torch.Tensor, doy: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        doy: torch.Tensor | None = None,
+        *,
+        time_valid: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Run the backbone on images or a time series and return the hooked feature maps."""
         self._validate_temporal_input(x)
-        steps = 0
-        if x.ndim == 5:
-            batch, steps = x.shape[0], x.shape[1]
-            x = x.reshape(batch * steps, *x.shape[2:])
+        x, layout = self._flatten_time(x, time_valid)
         self._features.clear()
         self._run_backbone(x, doy)
         features = [self._process_feature(self._features[n]) for n in self.layer_names]
-        if steps:
-            features = [self._pool_time(f, steps) for f in features]
+        if layout is not None:
+            features = [self._pool_time(f, layout) for f in features]
         return features
 
     def _run_backbone(self, x: torch.Tensor, doy: torch.Tensor | None = None) -> None:
@@ -657,10 +661,9 @@ class SegmentationProbe(nn.Module):
                     images, masks = batch[0].to(device), batch[1]
 
                 self._validate_temporal_input(images)
-                steps = 0
-                if images.ndim == 5:
-                    steps = images.shape[1]
-                    images = images.flatten(0, 1)
+                images, layout = self._flatten_time(
+                    images, batch.get("time_valid") if isinstance(batch, dict) else None
+                )
 
                 if masks.ndim == 4:
                     masks = masks.squeeze(1)
@@ -674,8 +677,8 @@ class SegmentationProbe(nn.Module):
 
                 for li, n in enumerate(self.layer_names):
                     feat = self._process_feature(self._features[n])
-                    if steps:
-                        feat = self._pool_time(feat, steps)
+                    if layout is not None:
+                        feat = self._pool_time(feat, layout)
                     batches_per_layer[li].append(feat.to(dtype=cache_dtype, device="cpu"))
                 all_masks.append(masks.cpu())
         finally:
@@ -686,7 +689,13 @@ class SegmentationProbe(nn.Module):
         logger.info("Cached features for %s samples.", masks_tensor.shape[0])
         return CachedFeaturesDataset(layer_tensors, masks_tensor)
 
-    def forward(self, x: torch.Tensor, *, doy: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        doy: torch.Tensor | None = None,
+        time_valid: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Compute segmentation logits from input images.
 
         Args:
@@ -694,16 +703,14 @@ class SegmentationProbe(nn.Module):
                 Each time step is encoded as an image before pooling features over ``T``.
                 This gives the head one map per sample.
             doy: Optional image-aligned ordinal dates for date-aware backbones.
+            time_valid: Optional ``(B, T)`` mask of real dates; pooling skips the others.
 
         Returns:
             Logits tensor of shape ``(B, num_classes, H, W)``.
         """
         input_h, input_w = x.shape[-2:]
         self._validate_temporal_input(x)
-        steps = 0
-        if x.ndim == 5:
-            batch, steps = x.shape[0], x.shape[1]
-            x = x.reshape(batch * steps, *x.shape[2:])
+        x, layout = self._flatten_time(x, time_valid)
 
         self._run_backbone(x, doy)
 
@@ -718,11 +725,11 @@ class SegmentationProbe(nn.Module):
                 "full fine-tuning would leave its weights unchanged. Remove torch.no_grad() or "
                 "torch.inference_mode() from the model's forward pass."
             )
-        if steps:
-            features = [self._pool_time(f, steps) for f in features]
+        if layout is not None:
+            features = [self._pool_time(f, layout) for f in features]
         check_finite_features(features)
         if self._anyup is not None:
-            if steps:
+            if layout is not None:
                 raise ValueError("upsampler 'anyup' does not support time series inputs.")
             self._anyup.guidance = anyup.anyup_guidance(x, self._anyup_rgb)
             try:
@@ -731,8 +738,34 @@ class SegmentationProbe(nn.Module):
                 self._anyup.guidance = None
         return self.head(features, input_h, input_w)
 
-    def _pool_time(self, feat: torch.Tensor, steps: int) -> torch.Tensor:
-        """Reduce ``(B*T, C, H, W)`` back to ``(B, C, H, W)`` over time."""
+    @staticmethod
+    def _flatten_time(
+        x: torch.Tensor, time_valid: torch.Tensor | None
+    ) -> tuple[torch.Tensor, int | torch.Tensor | None]:
+        """Flatten a ``(B, T, C, H, W)`` series to the frames to encode.
+
+        Returns the frames and the layout :meth:`_pool_time` needs: ``None`` for images, ``T``
+        for a full series, or the ``(B, T)`` mask whose valid frames alone are kept.
+        """
+        if x.ndim != 5:
+            return x, None
+        if time_valid is None:
+            return x.flatten(0, 1), x.shape[1]
+        valid = time_valid.to(device=x.device, dtype=torch.bool)
+        return x.flatten(0, 1)[valid.flatten()], valid
+
+    def _pool_time(self, feat: torch.Tensor, layout: int | torch.Tensor) -> torch.Tensor:
+        """Reduce encoded frames back to ``(B, C, H, W)`` over time."""
         c, h, w = feat.shape[1:]
-        feat = feat.view(-1, steps, c, h, w)
-        return feat.mean(dim=1) if self.temporal_pool == "mean" else feat.amax(dim=1)
+        if isinstance(layout, int):
+            feat = feat.view(-1, layout, c, h, w)
+            return feat.mean(dim=1) if self.temporal_pool == "mean" else feat.amax(dim=1)
+        valid = layout.to(feat.device)
+        full = feat.new_zeros(valid.numel(), c, h, w)
+        full[valid.flatten()] = feat
+        full = full.view(*valid.shape, c, h, w)
+        weight = valid[:, :, None, None, None]
+        if self.temporal_pool == "max":
+            return full.masked_fill(~weight, float("-inf")).amax(dim=1)
+        total = full.sum(dim=1, dtype=torch.float32)
+        return (total / weight.sum(dim=1).clamp(min=1)).to(feat.dtype)

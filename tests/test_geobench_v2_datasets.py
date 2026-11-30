@@ -365,7 +365,8 @@ class MockPASTIS:
 
     Mirrors the real upstream loader: per-sensor ``image_<sensor>`` keys with a leading time
     axis for time series, transformed, moved to ``(C, T, H, W)`` for ``CTHW``, and then joined
-    on the first axis into a single ``image`` only when ``return_stacked_image`` is set.
+    on the first axis into a new ``{image, mask}`` sample only when ``return_stacked_image`` is
+    set.
     """
 
     sensor_values: ClassVar[dict[str, float]] = {"s2": 1.0, "s1_asc": 2.0, "s1_desc": 3.0}
@@ -410,9 +411,8 @@ class MockPASTIS:
             for sensor in self.band_order:
                 sample[f"image_{sensor}"] = sample[f"image_{sensor}"].permute(1, 0, 2, 3)
         if self.return_stacked_image:
-            sample["image"] = torch.cat(
-                [sample.pop(f"image_{sensor}") for sensor in self.band_order], 0
-            )
+            image = torch.cat([sample[f"image_{sensor}"] for sensor in self.band_order], 0)
+            sample = {"image": image, "mask": sample["mask"]}
         return sample
 
 
@@ -452,6 +452,8 @@ class TestPASTISSampleConstruction:
         )
         batch = next(iter(train_dl))
         assert batch["image"].shape == (2, 3, 8, 8)
+        assert batch["mask"].shape == (2, 8, 8)
+        assert [side.tolist() for side in batch["resized_from"]] == [[16, 16], [16, 16]]
 
     def test_time_steps_requests_a_time_series(self, mocked_pastis):
         PASTIS().get_dataset("train", bands=("b04", "b03", "b02"), time_steps=4)

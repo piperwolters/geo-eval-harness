@@ -71,29 +71,19 @@ def v2_checksums(dataset: str) -> dict[str, str]:
     }
 
 
-class _ChainedTransform:
-    """Canonicalize an upstream V2 sample, then apply the framework transform."""
-
-    def __init__(self, canonicalize: Callable[[dict], dict], transform: Callable | None) -> None:
-        self.canonicalize = canonicalize
-        self.transform = transform
-
-    def __call__(self, sample: dict) -> dict:
-        sample = self.canonicalize(sample)
-        if self.transform is None:
-            return sample
-        if "image" in sample:
-            return self.transform(sample)
-        image_keys = [k for k in sample if k.startswith("image_")]
-        for index, key in enumerate(image_keys):
-            wrapped = {"image": sample[key]}
-            if index == 0 and "mask" in sample:
-                wrapped["mask"] = sample["mask"]
-            wrapped = self.transform(wrapped)
-            sample[key] = wrapped["image"]
-            if "mask" in wrapped:
-                sample["mask"] = wrapped["mask"]
-        return sample
+def _apply_transform(transform: Callable, sample: dict) -> dict:
+    """Apply a framework transform to ``image``, or to each ``image_<key>`` and the mask."""
+    if "image" in sample:
+        return transform(sample)
+    image_keys = [k for k in sample if k.startswith("image_")]
+    for index, key in enumerate(image_keys):
+        wrapped = {"image": sample[key]}
+        if index == 0 and "mask" in sample:
+            wrapped["mask"] = sample["mask"]
+        wrapped = transform(wrapped)
+        sample[key] = wrapped.pop("image")
+        sample.update(wrapped)
+    return sample
 
 
 class GeoBenchv2(Dataset):
@@ -108,10 +98,12 @@ class GeoBenchv2(Dataset):
             for single-modality datasets, or ``dict[modality, list[str]]`` for
             multi-modality ones).
         transforms: Optional sample transform forwarded to the upstream class.
+        transform: Optional framework transform applied to the upstream sample, after upstream
+            stacking rebuilds it.
         **kwargs: Additional keyword arguments forwarded to the upstream class.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - upstream and framework transforms are both public.
         self,
         root: str | Path,
         dataset_name: str,
@@ -119,6 +111,7 @@ class GeoBenchv2(Dataset):
         *,
         band_order: object | None = None,
         transforms: Callable | None = None,
+        transform: Callable | None = None,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -151,12 +144,14 @@ class GeoBenchv2(Dataset):
         self._inner: Dataset = cls(**forward)
         self.dataset_name = dataset_name
         self.split = split
+        self._transform = transform
 
     def __len__(self) -> int:
         return len(self._inner)  # type: ignore[arg-type]
 
     def __getitem__(self, index: int) -> dict:
-        return self._inner[index]
+        sample = self._inner[index]
+        return sample if self._transform is None else _apply_transform(self._transform, sample)
 
 
 class _TimeFirstDataset(Dataset):
@@ -251,7 +246,8 @@ class _V2Dataset(BenchDataset):
             dataset_name=self.name,
             split=split,
             band_order=band_order,
-            transforms=_ChainedTransform(self.canonicalize_sample, transform),
+            transforms=self.canonicalize_sample,
+            transform=transform,
             **kwargs,
         )
         return dataset if time_steps in (None, 1) else _TimeFirstDataset(dataset)

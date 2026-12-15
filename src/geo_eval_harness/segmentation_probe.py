@@ -2,6 +2,7 @@
 
 import logging
 import math
+import os
 import re
 from collections.abc import Callable, Iterator
 from typing import Any, cast
@@ -28,6 +29,7 @@ from geo_eval_harness.models.segmentation_heads import (
     ViTNeck,
     feature_moments,
 )
+from geo_eval_harness.models.temporal_pool import TemporalHead, days_since_reference
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,8 @@ MAX_NONFINITE_FRACTION = 0.05
 
 # Leave room for decoder activations when placing a feature cache on CUDA.
 _CACHE_HEADROOM_BYTES = 6 * 2**30
+#: Host memory all unpooled series caches of one run may take, ``GEH_SERIES_CACHE_GIB``.
+_SERIES_CACHE_GIB = float(os.environ.get("GEH_SERIES_CACHE_GIB", "160"))
 
 
 class NonFiniteFeaturesError(FloatingPointError):
@@ -139,7 +143,7 @@ class GPUTensorCache:
     @classmethod
     def from_cached(
         cls,
-        cache: "CachedFeaturesDataset",
+        cache: "CachedFeaturesDataset | SeriesFeatureCache",
         device: torch.device | str,
         *,
         amp: bool = True,
@@ -154,6 +158,8 @@ class GPUTensorCache:
         Returns:
             A cache on the selected storage device, with dtype determined by ``device`` and ``amp``.
         """
+        if isinstance(cache, SeriesFeatureCache):
+            return cache.place(device, amp=amp)
         target_device = torch.device(device)
         dtype = torch.float16 if amp and target_device.type == "cuda" else torch.float32
         if target_device.type == "cuda":
@@ -188,6 +194,71 @@ class GPUTensorCache:
         for start in range(0, len(self), batch_size):
             s = slice(start, start + batch_size)
             yield [t[s] for t in self.layer_tensors], self.masks[s]
+
+
+class SeriesFeatureCache(GPUTensorCache):
+    """Unpooled per-date features for a learned temporal head.
+
+    ``layer_tensors[li]`` holds every sample's valid dates back to back, ``(M, C, H, W)``;
+    sample ``i`` owns rows ``offsets[i]:offsets[i + 1]``, dated by ``days``. Batches are padded to
+    their longest series and end with a ``(B, T, 2)`` meta tensor of valid flags and days, the
+    input :class:`TemporalHead` expects.
+    """
+
+    def __init__(
+        self,
+        layer_tensors: list[torch.Tensor],
+        masks: torch.Tensor,
+        offsets: torch.Tensor,
+        days: torch.Tensor,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        super().__init__(layer_tensors, masks, device)
+        self.offsets = offsets
+        self.days = days
+
+    def place(self, device: torch.device | str, *, amp: bool = True) -> "SeriesFeatureCache":
+        """Move frames to ``device`` if they fit with headroom, else keep them on the host."""
+        target = torch.device(device)
+        dtype = torch.float16 if amp and target.type == "cuda" else torch.float32
+        needed = sum(t.numel() for t in self.layer_tensors) * torch.empty((), dtype=dtype).itemsize
+        logger.info("Series feature cache: %.1f GiB", needed / 2**30)
+        if target.type == "cuda":
+            free, _ = torch.cuda.mem_get_info(target)
+            if needed > free - 3 * _CACHE_HEADROOM_BYTES:
+                return self
+        return SeriesFeatureCache(
+            [t.to(target, dtype=dtype) for t in self.layer_tensors],
+            self.masks.to(target),
+            self.offsets.to(target),
+            self.days.to(target),
+            target,
+        )
+
+    def _batch(self, index: torch.Tensor) -> tuple[list[torch.Tensor], torch.Tensor]:
+        index = index.to(self.offsets.device)
+        start, length = self.offsets[index], self.offsets[index + 1] - self.offsets[index]
+        steps = torch.arange(int(length.max()), device=start.device)
+        valid = steps[None] < length[:, None]
+        rows = (start[:, None] + steps[None]).where(valid, 0)
+        days = self.days[rows].where(valid, 0)
+        layers = [t[rows] * valid[:, :, None, None, None].to(t.dtype) for t in self.layer_tensors]
+        meta = torch.stack([valid.to(layers[0].dtype), days.to(layers[0].dtype)], dim=-1)
+        return [*layers, meta], self.masks[index.to(self.masks.device)]
+
+    def shuffled_batches(
+        self, batch_size: int, *, shuffle_device: torch.device | str | None = None
+    ) -> Iterator[tuple[list[torch.Tensor], torch.Tensor]]:
+        """Yield random padded mini-batches."""
+        rng_device = self.device if shuffle_device is None else shuffle_device
+        idx = torch.randperm(len(self), device=rng_device).to(self.device)
+        for start in range(0, len(self), batch_size):
+            yield self._batch(idx[start : start + batch_size])
+
+    def ordered_batches(self, batch_size: int) -> Iterator[tuple[list[torch.Tensor], torch.Tensor]]:
+        """Yield padded mini-batches in sample order."""
+        for start in range(0, len(self), batch_size):
+            yield self._batch(torch.arange(start, min(start + batch_size, len(self))))
 
 
 class SegmentationProbe(nn.Module):
@@ -246,8 +317,10 @@ class SegmentationProbe(nn.Module):
     ) -> None:
         super().__init__()
         self.amp = amp
-        if temporal_pool not in ("mean", "max"):
-            raise ValueError(f"temporal_pool must be 'mean' or 'max', got {temporal_pool!r}")
+        if temporal_pool not in ("mean", "max", "ltae"):
+            raise ValueError(
+                f"temporal_pool must be 'mean', 'max' or 'ltae', got {temporal_pool!r}"
+            )
         self.temporal_pool = temporal_pool
         self.backbone = backbone
         self.layer_names = layer_names
@@ -315,6 +388,13 @@ class SegmentationProbe(nn.Module):
                 raise ValueError("feature_standardize requires a frozen backbone.")
             self.standardizer = FeatureStandardizer(self.channels_list).to(self._backbone_device())
             self.head = StandardizedHead(self.standardizer, self.head)
+        if temporal_pool == "ltae":
+            if not self.freeze_backbone or feature_standardize or self._anyup is not None:
+                raise ValueError(
+                    "temporal_pool 'ltae' needs a frozen backbone, no feature_standardize and no "
+                    "anyup upsampler."
+                )
+            self.head = TemporalHead(self.channels_list, self.head).to(self._backbone_device())
 
     @property
     def sweep_head(self) -> SweepPatchLinearHead | None:
@@ -619,6 +699,8 @@ class SegmentationProbe(nn.Module):
             raise ValueError("This backbone supports snapshots only; drop input.time_steps.")
         if images.ndim == 5 and self._native_series and self.temporal_pool != "mean":
             raise ValueError("A native time-series backbone pools dates itself; use mean.")
+        if self.temporal_pool == "ltae" and images.ndim != 5:
+            raise ValueError("temporal_pool 'ltae' needs a time series input.")
 
     def reshape_tokens(self, feat: torch.Tensor) -> torch.Tensor:
         """Reshape token features into a spatial grid, accounting for prefix tokens.
@@ -680,6 +762,8 @@ class SegmentationProbe(nn.Module):
         try:
             batches_per_layer: list[list[torch.Tensor]] = [[] for _ in self.layer_names]
             all_masks: list[torch.Tensor] = []
+            all_lengths: list[torch.Tensor] = []
+            all_days: list[torch.Tensor] = []
             device = self._backbone_device()
 
             for batch in dataloader:
@@ -710,19 +794,57 @@ class SegmentationProbe(nn.Module):
                         doy=batch.get("doy") if isinstance(batch, dict) else None,
                     )
 
+                learned = self.temporal_pool == "ltae"
+                if learned:
+                    valid, days = self._series_dates(series)
+                    all_lengths.append(valid.sum(dim=1))
+                    all_days.append(days[valid])
+                    if len(all_lengths) == 1:
+                        self._check_series_budget(images, len(dataloader.dataset), valid)
                 for li, n in enumerate(self.layer_names):
                     feat = self._process_feature(self._features[n])
-                    if layout is not None:
+                    if layout is not None and not learned:
                         feat = self._pool_time(feat, layout)
                     batches_per_layer[li].append(feat.to(dtype=cache_dtype, device="cpu"))
                 all_masks.append(masks.cpu())
         finally:
             self.backbone.train(was_training)
 
-        layer_tensors = [torch.cat(batches) for batches in batches_per_layer]
+        layer_tensors = []
+        while batches_per_layer:
+            layer_tensors.append(torch.cat(batches_per_layer.pop(0)))
         masks_tensor = torch.cat(all_masks)
         logger.info("Cached features for %s samples.", masks_tensor.shape[0])
+        if self.temporal_pool == "ltae":
+            lengths = torch.cat(all_lengths)
+            offsets = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)])
+            return SeriesFeatureCache(layer_tensors, masks_tensor, offsets, torch.cat(all_days))
         return CachedFeaturesDataset(layer_tensors, masks_tensor)
+
+    def _check_series_budget(self, frames: torch.Tensor, n_samples: int, valid: torch.Tensor) -> None:
+        """Fail before a split's unpooled features would exceed the run's host budget."""
+        per_frame = sum(
+            self._process_feature(self._features[n])[0].numel() * 2 for n in self.layer_names
+        )
+        projected = per_frame * n_samples * float(valid.sum(1).float().mean())
+        self._series_bytes = getattr(self, "_series_bytes", 0) + projected
+        logger.info(
+            "Series cache: %.2f MiB per date, ~%.1f GiB for this split, ~%.1f GiB so far",
+            per_frame / 2**20, projected / 2**30, self._series_bytes / 2**30,
+        )
+        if self._series_bytes > _SERIES_CACHE_GIB * 2**30:
+            raise MemoryError(
+                f"Unpooled series features need ~{self._series_bytes / 2**30:.0f} GiB, over the "
+                f"{_SERIES_CACHE_GIB:.0f} GiB GEH_SERIES_CACHE_GIB budget."
+            )
+
+    @staticmethod
+    def _series_dates(series: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the ``(B, T)`` valid mask and days since the reference of a dated batch."""
+        valid, timestamps = series.get("time_valid"), series.get("timestamps")
+        if valid is None or timestamps is None:
+            raise ValueError("temporal_pool 'ltae' needs time_valid and timestamps per date.")
+        return valid.cpu().bool(), days_since_reference(timestamps.cpu())
 
     def forward(
         self,
@@ -763,7 +885,13 @@ class SegmentationProbe(nn.Module):
                 "full fine-tuning would leave its weights unchanged. Remove torch.no_grad() or "
                 "torch.inference_mode() from the model's forward pass."
             )
-        if layout is not None:
+        if self.temporal_pool == "ltae":
+            valid, days = self._series_dates({"time_valid": time_valid, "timestamps": timestamps})
+            valid = valid.to(x.device)
+            features = [self._unflatten_time(f, valid) for f in features]
+            meta = torch.stack([valid.to(features[0].dtype), days.to(x.device, features[0].dtype)], -1)
+            features = [*features, meta]
+        elif layout is not None:
             features = [self._pool_time(f, layout) for f in features]
         check_finite_features(features)
         if self._anyup is not None:
@@ -791,6 +919,13 @@ class SegmentationProbe(nn.Module):
             return x.flatten(0, 1), x.shape[1]
         valid = time_valid.to(device=x.device, dtype=torch.bool)
         return x.flatten(0, 1)[valid.flatten()], valid
+
+    @staticmethod
+    def _unflatten_time(feat: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        """Scatter the valid frames' features back to a zero-padded ``(B, T, C, H, W)`` series."""
+        full = feat.new_zeros(valid.numel(), *feat.shape[1:])
+        full[valid.flatten()] = feat
+        return full.view(*valid.shape, *feat.shape[1:])
 
     def _pool_time(self, feat: torch.Tensor, layout: int | torch.Tensor) -> torch.Tensor:
         """Reduce encoded frames back to ``(B, C, H, W)`` over time."""

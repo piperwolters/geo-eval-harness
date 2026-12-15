@@ -25,6 +25,7 @@ from .segmentation_lora import apply_lora, has_lora_adapters, merged_lora, set_l
 from .segmentation_probe import (
     MAX_NONFINITE_FRACTION,
     CachedFeaturesDataset,
+    SeriesFeatureCache,
     GPUTensorCache,
     NonFiniteFeaturesError,
     SegmentationProbe,
@@ -591,12 +592,12 @@ class SegmentationSolver:
         self._check_train_batch_size(batch_size)
         gpu_train = (
             train_cache
-            if isinstance(train_cache, GPUTensorCache)
+            if isinstance(train_cache, GPUTensorCache) and not isinstance(train_cache, SeriesFeatureCache)
             else GPUTensorCache.from_cached(train_cache, self.device, amp=self.amp)
         )
         gpu_val = (
             GPUTensorCache.from_cached(val_cache, self.device, amp=self.amp)
-            if isinstance(val_cache, CachedFeaturesDataset)
+            if isinstance(val_cache, CachedFeaturesDataset | SeriesFeatureCache)
             else val_cache
         )
 

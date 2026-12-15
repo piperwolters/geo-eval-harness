@@ -299,7 +299,7 @@ class SegmentationConfig(StrictModel):
     learning_rate: StrictFloat = Field(default=1e-3, gt=0)
     epochs: StrictInt = Field(default=10, gt=0)
     batch_size: StrictInt = Field(default=64, gt=0)
-    temporal_pool: Literal["mean", "max"] = "mean"
+    temporal_pool: Literal["mean", "max", "ltae"] = "mean"
     scheduler: Literal["cosine", "none"] = "cosine"
     ignore_index: StrictInt = 255
     cache_features: StrictBool = True

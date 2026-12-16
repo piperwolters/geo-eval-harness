@@ -661,7 +661,6 @@ def evaluate_segmentation(
         logger.info("Caching backbone features for train and val splits...")
         train_cache = probe.extract_segmentation_features(train_loader, cache_dtype=cache_dtype)
         val_cache = probe.extract_segmentation_features(val_loader, cache_dtype=cache_dtype)
-        test_cache = probe.extract_segmentation_features(test_loader, cache_dtype=cache_dtype)
         if seg_cfg.feature_standardize:
             probe.fit_standardizer(train_cache)
         solver.fit_cached(
@@ -672,6 +671,10 @@ def evaluate_segmentation(
             verbose=verbose,
             on_epoch=on_epoch,
         )
+        # Unpooled series caches are large: free train and val before caching the test split.
+        del train_cache, val_cache
+        probe.release_series_budget()
+        test_cache = probe.extract_segmentation_features(test_loader, cache_dtype=cache_dtype)
         eval_result = solver.evaluate_cached(
             test_cache,
             batch_size=probe_batch_size,

@@ -821,6 +821,10 @@ class SegmentationProbe(nn.Module):
             return SeriesFeatureCache(layer_tensors, masks_tensor, offsets, torch.cat(all_days))
         return CachedFeaturesDataset(layer_tensors, masks_tensor)
 
+    def release_series_budget(self) -> None:
+        """Forget earlier splits' series caches once they are freed."""
+        self._series_bytes = 0
+
     def _check_series_budget(self, frames: torch.Tensor, n_samples: int, valid: torch.Tensor) -> None:
         """Fail before a split's unpooled features would exceed the run's host budget."""
         per_frame = sum(

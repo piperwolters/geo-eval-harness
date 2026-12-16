@@ -41,6 +41,8 @@ MAX_NONFINITE_FRACTION = 0.05
 _CACHE_HEADROOM_BYTES = 6 * 2**30
 #: Host memory all unpooled series caches of one run may take, ``GEH_SERIES_CACHE_GIB``.
 _SERIES_CACHE_GIB = float(os.environ.get("GEH_SERIES_CACHE_GIB", "160"))
+# GPU memory left free beside a GPU-resident series cache, for L-TAE attention on long batches.
+_SERIES_GPU_RESERVE_BYTES = float(os.environ.get("GEH_SERIES_GPU_RESERVE_GIB", "18")) * 2**30
 
 
 class NonFiniteFeaturesError(FloatingPointError):
@@ -225,7 +227,7 @@ class SeriesFeatureCache(GPUTensorCache):
         logger.info("Series feature cache: %.1f GiB", needed / 2**30)
         if target.type == "cuda":
             free, _ = torch.cuda.mem_get_info(target)
-            if needed > free - 3 * _CACHE_HEADROOM_BYTES:
+            if needed > free - _SERIES_GPU_RESERVE_BYTES:
                 return self
         return SeriesFeatureCache(
             [t.to(target, dtype=dtype) for t in self.layer_tensors],

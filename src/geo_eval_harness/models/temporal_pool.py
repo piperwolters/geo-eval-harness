@@ -16,6 +16,7 @@ import math
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 #: Reference date of the day counts, 2018-09-01, the start of the PASTIS season (as in U-TAE).
 _REFERENCE_YEAR, _REFERENCE_DAY_OF_YEAR = 2018, 243
@@ -40,6 +41,10 @@ def _sinusoid(days: torch.Tensor, dim: int, period: float = 1000.0) -> torch.Ten
     freq = period ** (-torch.arange(half, device=days.device, dtype=torch.float32) / half)
     angle = days.float()[..., None] * freq
     return torch.cat([angle.sin(), angle.cos()], dim=-1)
+
+
+# Larger series are pooled in row chunks, recomputed in backward, to bound activation memory.
+_CHUNK_ELEMENTS = 2**28
 
 
 class TemporalAttentionPool(nn.Module):
@@ -79,6 +84,18 @@ class TemporalAttentionPool(nn.Module):
 
         ``days`` ``(B, T)`` are the dates' days since the reference; padding entries are ignored.
         """
+        rows = max(1, _CHUNK_ELEMENTS // max(1, x[:, :, :, :1].numel()))
+        if rows >= x.shape[3]:
+            return self._pool(x, valid, days)
+        chunks = []
+        for chunk in x.split(rows, dim=3):
+            if torch.is_grad_enabled():
+                chunks.append(checkpoint(self._pool, chunk, valid, days, use_reentrant=False))
+            else:
+                chunks.append(self._pool(chunk, valid, days))
+        return torch.cat(chunks, dim=2)
+
+    def _pool(self, x: torch.Tensor, valid: torch.Tensor, days: torch.Tensor) -> torch.Tensor:
         b, t, c, h, w = x.shape
         attn = self.attention(x, valid, days).to(x.dtype)  # B, H, W, T, heads
         values = x.view(b, t, self.n_head, c // self.n_head, h, w)
